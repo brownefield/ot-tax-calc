@@ -1,15 +1,7 @@
 "use client";
 import { useState, useCallback, useRef, useEffect } from "react";
 
-const FILING_CAPS: Record<string, number> = {
-  single: 12500,
-  married: 25000,
-};
-
-const PHASE_OUT: Record<string, number> = {
-  single: 100000,
-  married: 150000,
-};
+import { calcOvertimeDeduction, parseDollars } from "../lib/overtimeDeduction";
 
 function parseLESText(text: string) {
   const result = {
@@ -193,15 +185,7 @@ async function generatePDF(
     }
   });
 
-  const cap = FILING_CAPS[filingStatus];
-  const phaseOutStart = PHASE_OUT[filingStatus];
-  let deductible = Math.min(totalPremium, cap);
-  let phaseOutApplied = false;
-  if (magi > phaseOutStart) {
-    const reduction = Math.min(1, (magi - phaseOutStart) / 50000);
-    deductible = deductible * (1 - reduction);
-    phaseOutApplied = true;
-  }
+  const { cap, deductible, reduction, phaseOutApplied } = calcOvertimeDeduction(totalPremium, filingStatus, magi);
 
   // Estimated tax savings (rough: 22% federal bracket)
   const estimatedSavings = deductible * 0.22;
@@ -329,7 +313,7 @@ async function generatePDF(
     ["Total Overtime Earnings (1.5x rate)", `$${fmt(totalOTEarnings)}`],
     ["Premium Portion (0.5x — deductible under FLSA)", `$${fmt(totalPremium)}`],
     [`Deduction Cap (${filingStatus === "single" ? "Single" : "MFJ"})`, `$${cap.toLocaleString()}`],
-    ...(phaseOutApplied ? [[`MAGI Phase-Out Reduction (MAGI: $${fmt(magi)})`, "Applied"]] : []),
+    ...(phaseOutApplied ? [[`MAGI Phase-Out Reduction (MAGI: $${fmt(magi)})`, `-$${fmt(reduction)}`]] : []),
     ["Final Deductible Amount", `$${fmt(deductible)}`],
     ["Estimated Federal Tax Savings (est. 22% bracket)", `$${fmt(estimatedSavings)}`],
   ];
@@ -536,7 +520,7 @@ export default function OTTaxCalc() {
   const handleGeneratePDF = async () => {
     setGenerating(true);
     try {
-      await generatePDF(parsedData, filingStatus, employeeName, parseFloat(magi) || 0);
+      await generatePDF(parsedData, filingStatus, employeeName, parseDollars(magi));
     } catch (err) {
       setError("Failed to generate PDF. Please try again.");
     }
@@ -553,15 +537,8 @@ export default function OTTaxCalc() {
       totalPremium += d.overtimeAmount / 3;
     }
   });
-  const cap = FILING_CAPS[filingStatus];
-  let deductible = Math.min(totalPremium, cap);
-  const magiNum = parseFloat(magi) || 0;
-  let phaseOutApplied = false;
-  if (magiNum > PHASE_OUT[filingStatus]) {
-    const reduction = Math.min(1, (magiNum - PHASE_OUT[filingStatus]) / 50000);
-    deductible = deductible * (1 - reduction);
-    phaseOutApplied = true;
-  }
+  const magiNum = parseDollars(magi);
+  const { cap, deductible, phaseOutApplied } = calcOvertimeDeduction(totalPremium, filingStatus, magiNum);
   const estimatedSavings = deductible * 0.22;
 
   const resetAll = () => {
