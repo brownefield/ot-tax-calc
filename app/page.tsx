@@ -1,7 +1,16 @@
 "use client";
 import { useState, useCallback, useRef, useEffect } from "react";
 
-import { calcOvertimeDeduction, parseDollars } from "../lib/overtimeDeduction";
+import {
+  FIRST_TAX_YEAR,
+  LAST_TAX_YEAR,
+  entriesForYear,
+  overtimePremium,
+  parseDollars,
+  summarizeOvertime,
+  taxYearOf,
+  taxYearsIn,
+} from "../lib/overtimeDeduction";
 
 function parseLESText(text: string) {
   const result = {
@@ -74,6 +83,17 @@ function parseLESText(text: string) {
   return result;
 }
 
+const MANUAL_FIELDS = [
+  { field: "payPeriodEnd", placeholder: "MM/DD/YY", label: "Pay Date" },
+  { field: "overtimeHours", placeholder: "0", label: "OT Hours" },
+  { field: "hourlyRate", placeholder: "0.00", label: "Base Rate" },
+  { field: "otRate", placeholder: "0.00", label: "OT Rate" },
+  { field: "overtimeAmount", placeholder: "0.00", label: "OT Amount" },
+];
+
+const MANUAL_HINT =
+  "Use the date you were paid: overtime counts in the year it was paid, so a late-December period paid in January belongs to the next year. Enter your base (regular) hourly rate if you were paid double time or anything other than time-and-a-half. Without it, the calculator assumes time-and-a-half.";
+
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 function getMonthFromDate(dateStr: string) {
@@ -130,6 +150,7 @@ interface ManualEntry {
   overtimeHours: string;
   overtimeAmount: string;
   otRate: string;
+  hourlyRate: string;
   id: number;
 }
 
@@ -138,7 +159,8 @@ async function generatePDF(
   parsedData: ParsedEntry[],
   filingStatus: string,
   employeeName: string,
-  magi: number
+  magi: number,
+  taxYear: number | null
 ) {
   // Dynamically load jsPDF
   if (!(window as any).jspdf) {
@@ -171,21 +193,17 @@ async function generatePDF(
   const gray = [120, 120, 120];
   const lightGray = [220, 220, 220];
 
-  // Calculations
-  const totalOTHours = parsedData.reduce((s, d) => s + d.overtimeHours, 0);
-  const totalOTEarnings = parsedData.reduce((s, d) => s + d.overtimeAmount, 0);
-
-  // Correct premium: use actual rates when available
-  let totalPremium = 0;
-  parsedData.forEach((d) => {
-    if (d.hourlyRate > 0 && d.overtimeHours > 0) {
-      totalPremium += d.overtimeHours * (d.otRate - d.hourlyRate);
-    } else {
-      totalPremium += d.overtimeAmount / 3;
-    }
-  });
-
-  const { cap, deductible, reduction, phaseOutApplied } = calcOvertimeDeduction(totalPremium, filingStatus, magi);
+  // Calculations: the same shared summary the screen uses
+  const {
+    totalHours: totalOTHours,
+    totalEarnings: totalOTEarnings,
+    totalPremium,
+    assumedCount,
+    cap,
+    deductible,
+    reduction,
+    phaseOutApplied,
+  } = summarizeOvertime(parsedData, filingStatus, magi);
 
   // Estimated tax savings (rough: 22% federal bracket)
   const estimatedSavings = deductible * 0.22;
@@ -204,7 +222,7 @@ async function generatePDF(
   doc.setFont("helvetica", "normal");
   doc.setFontSize(10);
   doc.setTextColor(180, 200, 190);
-  doc.text("One Big Beautiful Bill Act — Tax Year 2025", margin, 28);
+  doc.text(`One Big Beautiful Bill Act — ${taxYear ? `Tax Year ${taxYear}` : "Tax year not specified"}`, margin, 28);
 
   doc.setTextColor(180, 200, 190);
   const dateStr = new Date().toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" });
@@ -310,8 +328,8 @@ async function generatePDF(
   doc.roundedRect(margin, y - 4, pageWidth - margin * 2, 52, 3, 3, "F");
 
   const details = [
-    ["Total Overtime Earnings (1.5x rate)", `$${fmt(totalOTEarnings)}`],
-    ["Premium Portion (0.5x — deductible under FLSA)", `$${fmt(totalPremium)}`],
+    ["Total Overtime Earnings", `$${fmt(totalOTEarnings)}`],
+    [`Premium Portion (required half-time only)${assumedCount > 0 ? " *" : ""}`, `$${fmt(totalPremium)}`],
     [`Deduction Cap (${filingStatus === "single" ? "Single" : "MFJ"})`, `$${cap.toLocaleString()}`],
     ...(phaseOutApplied ? [[`MAGI Phase-Out Reduction (MAGI: $${fmt(magi)})`, `-$${fmt(reduction)}`]] : []),
     ["Final Deductible Amount", `$${fmt(deductible)}`],
@@ -345,7 +363,7 @@ async function generatePDF(
     d.otRate > 0 ? `$${d.otRate.toFixed(2)}` : "—",
     d.hourlyRate > 0 ? `$${d.hourlyRate.toFixed(2)}` : "—",
     `$${fmt(d.overtimeAmount)}`,
-    d.hourlyRate > 0 ? `$${fmt(d.overtimeHours * (d.otRate - d.hourlyRate))}` : `$${fmt(d.overtimeAmount / 3)}`,
+    `$${fmt(overtimePremium(d).premium)}${overtimePremium(d).method === "assumed-time-and-a-half" && d.overtimeAmount > 0 ? " *" : ""}`,
   ]);
 
   (doc as any).autoTable({
@@ -378,7 +396,14 @@ async function generatePDF(
     },
   });
 
-  y = (doc as any).lastAutoTable.finalY + 16;
+  y = (doc as any).lastAutoTable.finalY + 8;
+  if (assumedCount > 0) {
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(7);
+    doc.setTextColor(...gray);
+    doc.text("* No base rate given: assumes time-and-a-half (overtime pay divided by 3). Double time would be divided by 4.", margin, y);
+  }
+  y += 8;
 
   // Check if we need a new page for disclaimer
   if (y > 250) {
@@ -415,8 +440,8 @@ async function generatePDF(
 
   // Save
   const fileName = employeeName
-    ? `OT_Tax_Summary_${employeeName.replace(/\s+/g, "_")}_2025.pdf`
-    : "OT_Tax_Deduction_Summary_2025.pdf";
+    ? `OT_Tax_Summary_${employeeName.replace(/\s+/g, "_")}_${taxYear ?? "TaxYear"}.pdf`
+    : `OT_Tax_Deduction_Summary_${taxYear ?? "TaxYear"}.pdf`;
   doc.save(fileName);
 }
 
@@ -432,6 +457,7 @@ export default function OTTaxCalc() {
   const [employeeName, setEmployeeName] = useState("");
   const [magi, setMagi] = useState("");
   const [generating, setGenerating] = useState(false);
+  const [selectedYear, setSelectedYear] = useState<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const handleFiles = useCallback(async (newFiles: FileList) => {
@@ -488,7 +514,7 @@ export default function OTTaxCalc() {
   }, [handleFiles]);
 
   const addManualEntry = () => {
-    setManualEntries((prev) => [...prev, { payPeriodEnd: "", overtimeHours: "", overtimeAmount: "", otRate: "", id: Date.now() }]);
+    setManualEntries((prev) => [...prev, { payPeriodEnd: "", overtimeHours: "", overtimeAmount: "", otRate: "", hourlyRate: "", id: Date.now() }]);
     setShowManual(true);
   };
 
@@ -501,8 +527,8 @@ export default function OTTaxCalc() {
       .filter((e) => e.overtimeAmount || e.overtimeHours)
       .map((e) => ({
         fileName: "Manual Entry", name: "Manual", payPeriodEnd: e.payPeriodEnd, grade: "",
-        hourlyRate: 0, otRate: parseFloat(e.otRate) || 0, regularHours: 0, regularAmount: 0,
-        overtimeHours: parseFloat(e.overtimeHours) || 0, overtimeAmount: parseFloat(e.overtimeAmount) || 0, grossPay: 0,
+        hourlyRate: parseDollars(e.hourlyRate), otRate: parseDollars(e.otRate), regularHours: 0, regularAmount: 0,
+        overtimeHours: parseDollars(e.overtimeHours), overtimeAmount: parseDollars(e.overtimeAmount), grossPay: 0,
       }));
     if (newParsed.length > 0) {
       setParsedData((prev) => [...prev, ...newParsed]);
@@ -520,35 +546,38 @@ export default function OTTaxCalc() {
   const handleGeneratePDF = async () => {
     setGenerating(true);
     try {
-      await generatePDF(parsedData, filingStatus, employeeName, parseDollars(magi));
+      await generatePDF(countedData, filingStatus, employeeName, parseDollars(magi), activeYear);
     } catch (err) {
       setError("Failed to generate PDF. Please try again.");
     }
     setGenerating(false);
   };
 
-  const totalOTHours = parsedData.reduce((sum, d) => sum + d.overtimeHours, 0);
-  const totalOTEarnings = parsedData.reduce((sum, d) => sum + d.overtimeAmount, 0);
-  let totalPremium = 0;
-  parsedData.forEach((d) => {
-    if (d.hourlyRate > 0 && d.overtimeHours > 0) {
-      totalPremium += d.overtimeHours * (d.otRate - d.hourlyRate);
-    } else {
-      totalPremium += d.overtimeAmount / 3;
-    }
-  });
+  // The cap and phase-out apply per tax year, so only one year is ever totalled.
+  const years = taxYearsIn(parsedData);
+  const activeYear = selectedYear !== null && years.includes(selectedYear) ? selectedYear : years[years.length - 1] ?? null;
+  const countedData = entriesForYear(parsedData, activeYear);
+  const yearNotCovered = activeYear !== null && (activeYear < FIRST_TAX_YEAR || activeYear > LAST_TAX_YEAR);
   const magiNum = parseDollars(magi);
-  const { cap, deductible, phaseOutApplied } = calcOvertimeDeduction(totalPremium, filingStatus, magiNum);
+  const {
+    totalHours: totalOTHours,
+    totalEarnings: totalOTEarnings,
+    totalPremium,
+    assumedCount,
+    cap,
+    deductible,
+    phaseOutApplied,
+  } = summarizeOvertime(countedData, filingStatus, magiNum);
   const estimatedSavings = deductible * 0.22;
 
   const resetAll = () => {
     setParsedData([]); setError(""); setView("upload");
     setManualEntries([]); setShowManual(false);
-    setEmployeeName(""); setMagi("");
+    setEmployeeName(""); setMagi(""); setSelectedYear(null);
   };
 
   const monthlyData: Record<string, { hours: number; earnings: number; count: number }> = {};
-  parsedData.forEach((d) => {
+  countedData.forEach((d) => {
     const month = getMonthFromDate(d.payPeriodEnd);
     if (!monthlyData[month]) monthlyData[month] = { hours: 0, earnings: 0, count: 0 };
     monthlyData[month].hours += d.overtimeHours;
@@ -627,8 +656,8 @@ export default function OTTaxCalc() {
               <div style={{ marginTop: 24, padding: 24, background: "rgba(255,255,255,0.02)", border: "1px solid rgba(255,255,255,0.06)", borderRadius: 8 }}>
                 <div style={{ fontSize: 13, color: "#00ff88", marginBottom: 16, letterSpacing: 1 }}>MANUAL PAY PERIOD ENTRY</div>
                 {manualEntries.map((entry) => (
-                  <div key={entry.id} style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr 1fr", gap: 12, marginBottom: 12 }}>
-                    {[{ field: "payPeriodEnd", placeholder: "MM/DD/YY", label: "Pay Period" }, { field: "overtimeHours", placeholder: "0", label: "OT Hours" }, { field: "otRate", placeholder: "0.00", label: "OT Rate" }, { field: "overtimeAmount", placeholder: "0.00", label: "OT Amount" }].map(({ field, placeholder, label }) => (
+                  <div key={entry.id} style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(110px, 1fr))", gap: 12, marginBottom: 12 }}>
+                    {MANUAL_FIELDS.map(({ field, placeholder, label }) => (
                       <div key={field}>
                         <div style={{ fontSize: 10, color: "#5a6c7d", marginBottom: 4, letterSpacing: 1 }}>{label}</div>
                         <input value={entry[field as keyof ManualEntry]} onChange={(e) => updateManualEntry(entry.id, field, e.target.value)} placeholder={placeholder} style={{ ...inputStyle, padding: "8px 10px" }} />
@@ -636,6 +665,7 @@ export default function OTTaxCalc() {
                     ))}
                   </div>
                 ))}
+                <div style={{ fontSize: 11, color: "#5a6c7d", lineHeight: 1.6 }}>{MANUAL_HINT}</div>
                 <div style={{ display: "flex", gap: 12, marginTop: 16 }}>
                   <button onClick={addManualEntry} style={{ background: "none", border: "1px solid rgba(255,255,255,0.1)", color: "#5a6c7d", padding: "8px 16px", borderRadius: 4, cursor: "pointer", fontSize: 11, fontFamily: "inherit" }}>+ ADD PERIOD</button>
                   <button onClick={submitManualEntries} style={{ background: "rgba(0,255,136,0.15)", border: "1px solid #00ff88", color: "#00ff88", padding: "8px 20px", borderRadius: 4, cursor: "pointer", fontSize: 11, letterSpacing: 1, fontFamily: "inherit" }}>CALCULATE →</button>
@@ -677,6 +707,27 @@ export default function OTTaxCalc() {
             <div style={{ padding: 16, background: "rgba(0,255,136,0.03)", border: "1px solid rgba(0,255,136,0.1)", borderRadius: 8, marginBottom: 24, fontSize: 12, color: "#7a8c9d", lineHeight: 1.7 }}>
               <span style={{ color: "#00ff88", fontWeight: 700 }}>NOTE:</span> Deduction applies to the <span style={{ color: "#c8d6e5" }}>premium portion</span> (0.5x) only. Premium: <span style={{ color: "#ffd93d" }}>${fmt(totalPremium)}</span> • Cap: <span style={{ color: "#c8d6e5" }}>${cap.toLocaleString()}</span>
               {phaseOutApplied && <span style={{ color: "#ff6b6b" }}> • ⚠ MAGI phase-out applied</span>}
+              {assumedCount > 0 && (
+                <div style={{ marginTop: 6 }}>* {assumedCount === 1 ? "One period has" : `${assumedCount} periods have`} no base rate, so time-and-a-half is assumed (overtime pay ÷ 3). If you were paid double time, add your base rate: only the required half-time premium counts.</div>
+              )}
+            </div>
+
+            {/* Tax year */}
+            <div style={{ padding: 16, background: years.length > 1 || yearNotCovered ? "rgba(255,217,61,0.05)" : "rgba(255,255,255,0.02)", border: `1px solid ${years.length > 1 || yearNotCovered ? "rgba(255,217,61,0.3)" : "rgba(255,255,255,0.06)"}`, borderRadius: 8, marginBottom: 24, fontSize: 12, color: "#7a8c9d", lineHeight: 1.7 }}>
+              <span style={{ color: "#c8d6e5", fontWeight: 700 }}>TAX YEAR: {activeYear ?? "not specified"}</span>
+              {activeYear === null && <span> • Add a pay date to each period so the summary shows the right year.</span>}
+              {years.length > 1 && (
+                <div>
+                  Your pay periods fall in more than one year. The deduction is figured separately for each tax year, so only {activeYear} is totalled here.
+                  <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+                    {years.map((yr) => (
+                      <button key={yr} onClick={() => setSelectedYear(yr)} style={{ padding: "6px 14px", background: yr === activeYear ? "rgba(0,255,136,0.1)" : "rgba(255,255,255,0.02)", border: `1px solid ${yr === activeYear ? "#00ff88" : "rgba(255,255,255,0.08)"}`, borderRadius: 6, color: yr === activeYear ? "#00ff88" : "#5a6c7d", cursor: "pointer", fontSize: 12, fontFamily: "inherit" }}>{yr}</button>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {yearNotCovered && <div style={{ color: "#ff6b6b" }}>⚠ The overtime deduction only exists for tax years {FIRST_TAX_YEAR}–{LAST_TAX_YEAR}.</div>}
+              <div>Overtime counts in the year it was paid, not the year it was worked. Check any period that ends in late December.</div>
             </div>
 
             {/* PDF EXPORT BUTTON */}
@@ -716,7 +767,7 @@ export default function OTTaxCalc() {
             <div style={{ marginBottom: 32, background: "rgba(255,255,255,0.02)", border: "1px solid rgba(255,255,255,0.06)", borderRadius: 8, overflow: "hidden" }}>
               <div style={{ padding: "16px 20px", borderBottom: "1px solid rgba(255,255,255,0.06)" }}>
                 <span style={{ fontSize: 11, letterSpacing: 2, color: "#5a6c7d" }}>PAY PERIOD DETAIL</span>
-                <span style={{ float: "right", fontSize: 11, color: "#5a6c7d" }}>{parsedData.length} periods</span>
+                <span style={{ float: "right", fontSize: 11, color: "#5a6c7d" }}>{countedData.length} of {parsedData.length} periods counted</span>
               </div>
               <div style={{ overflowX: "auto" }}>
                 <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
@@ -729,15 +780,18 @@ export default function OTTaxCalc() {
                   </thead>
                   <tbody>
                     {parsedData.map((d, i) => {
-                      const premium = d.hourlyRate > 0 ? d.overtimeHours * (d.otRate - d.hourlyRate) : d.overtimeAmount / 3;
+                      const { premium, method } = overtimePremium(d);
+                      const assumed = method === "assumed-time-and-a-half" && d.overtimeAmount > 0;
+                      const rowYear = taxYearOf(d.payPeriodEnd);
+                      const counted = activeYear === null || rowYear === null || rowYear === activeYear;
                       return (
-                        <tr key={i} className="hover-row" style={{ borderBottom: "1px solid rgba(255,255,255,0.03)", animation: `slideIn 0.3s ease-out ${i * 0.03}s both` }}>
-                          <td style={{ padding: "10px 14px", color: "#c8d6e5" }}>{d.payPeriodEnd || d.fileName}</td>
+                        <tr key={i} className="hover-row" style={{ borderBottom: "1px solid rgba(255,255,255,0.03)", animation: `slideIn 0.3s ease-out ${i * 0.03}s both`, opacity: counted ? 1 : 0.35 }}>
+                          <td style={{ padding: "10px 14px", color: "#c8d6e5" }}>{d.payPeriodEnd || d.fileName}{!counted && ` (${rowYear}, not counted)`}</td>
                           <td style={{ padding: "10px 14px", textAlign: "right", color: d.overtimeHours > 0 ? "#c8d6e5" : "#3a4650" }}>{d.overtimeHours.toFixed(1)}</td>
                           <td style={{ padding: "10px 14px", textAlign: "right", color: "#5a6c7d" }}>{d.otRate > 0 ? `$${d.otRate.toFixed(2)}` : "—"}</td>
                           <td style={{ padding: "10px 14px", textAlign: "right", color: "#5a6c7d" }}>{d.hourlyRate > 0 ? `$${d.hourlyRate.toFixed(2)}` : "—"}</td>
                           <td style={{ padding: "10px 14px", textAlign: "right", color: d.overtimeAmount > 0 ? "#ffd93d" : "#3a4650" }}>${fmt(d.overtimeAmount)}</td>
-                          <td style={{ padding: "10px 14px", textAlign: "right", fontWeight: 600, color: premium > 0 ? "#00ff88" : "#3a4650" }}>${fmt(premium)}</td>
+                          <td style={{ padding: "10px 14px", textAlign: "right", fontWeight: 600, color: premium > 0 ? "#00ff88" : "#3a4650" }}>${fmt(premium)}{assumed && " *"}</td>
                           <td style={{ padding: "10px 14px", textAlign: "right" }}>
                             <button onClick={() => removeEntry(i)} style={{ background: "none", border: "none", color: "#5a6c7d", cursor: "pointer", fontSize: 14, padding: 4 }}>×</button>
                           </td>
@@ -761,8 +815,8 @@ export default function OTTaxCalc() {
               <div style={{ marginTop: 24, padding: 24, background: "rgba(255,255,255,0.02)", border: "1px solid rgba(255,255,255,0.06)", borderRadius: 8 }}>
                 <div style={{ fontSize: 13, color: "#00ff88", marginBottom: 16, letterSpacing: 1 }}>MANUAL PAY PERIOD ENTRY</div>
                 {manualEntries.map((entry) => (
-                  <div key={entry.id} style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr 1fr", gap: 12, marginBottom: 12 }}>
-                    {[{ field: "payPeriodEnd", placeholder: "MM/DD/YY", label: "Pay Period" }, { field: "overtimeHours", placeholder: "0", label: "OT Hours" }, { field: "otRate", placeholder: "0.00", label: "OT Rate" }, { field: "overtimeAmount", placeholder: "0.00", label: "OT Amount" }].map(({ field, placeholder, label }) => (
+                  <div key={entry.id} style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(110px, 1fr))", gap: 12, marginBottom: 12 }}>
+                    {MANUAL_FIELDS.map(({ field, placeholder, label }) => (
                       <div key={field}>
                         <div style={{ fontSize: 10, color: "#5a6c7d", marginBottom: 4, letterSpacing: 1 }}>{label}</div>
                         <input value={entry[field as keyof ManualEntry]} onChange={(e) => updateManualEntry(entry.id, field, e.target.value)} placeholder={placeholder} style={{ ...inputStyle, padding: "8px 10px" }} />
@@ -770,6 +824,7 @@ export default function OTTaxCalc() {
                     ))}
                   </div>
                 ))}
+                <div style={{ fontSize: 11, color: "#5a6c7d", lineHeight: 1.6 }}>{MANUAL_HINT}</div>
                 <div style={{ display: "flex", gap: 12, marginTop: 16 }}>
                   <button onClick={addManualEntry} style={{ background: "none", border: "1px solid rgba(255,255,255,0.1)", color: "#5a6c7d", padding: "8px 16px", borderRadius: 4, cursor: "pointer", fontSize: 11, fontFamily: "inherit" }}>+ ADD PERIOD</button>
                   <button onClick={submitManualEntries} style={{ background: "rgba(0,255,136,0.15)", border: "1px solid #00ff88", color: "#00ff88", padding: "8px 20px", borderRadius: 4, cursor: "pointer", fontSize: 11, letterSpacing: 1, fontFamily: "inherit" }}>CALCULATE →</button>
